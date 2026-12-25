@@ -1,0 +1,251 @@
+Description: Check what local senders give syslogd
+ Any local user could send syslogd a query object as a log message.
+ syslogd added the sender's real UID after a forged UID 0 but read the
+ first one, so the sender got the controls only root may use. syslogd
+ now drops such messages.
+ A facility number with no name or a long reserved facility from a user
+ other than root stopped syslogd. So did a Mach message that syslogd
+ could not receive, because it was too large or its rights or memory
+ could not be copied out, and a reply that could not be sent. syslogd
+ now drops such a message or reply and goes on.
+ Two strings with the same hash at the end of the memory store's string
+ cache made syslogd read past the cache. With one string in the cache, a
+ second string with the same hash did the same when it was released.
+ A request that syslogd refuses left its memory in syslogd. syslogd now
+ frees it.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-25
+
+--- a/aslcommon/asl_memory.c
++++ b/aslcommon/asl_memory.c
+@@ -20,6 +20,24 @@
+  * 
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-11-17: Keep string cache searches within the cache (APSL 2.0 section 2.2(b)). */
++/*
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ */
+ 
+ #include <unistd.h>
+ #include <stdlib.h>
+@@ -264,7 +282,7 @@ asl_memory_string_cache_search_hash(asl_
+ 	if (s->string_count == 1)
+ 	{
+ 		ms = s->string_cache[0];
+-		if (hash < ms->hash) return 0;
++		if (hash <= ms->hash) return 0;
+ 		return 1;
+ 	}
+ 
+@@ -330,7 +348,7 @@ asl_memory_string_retain(asl_memory_t *s
+ 	/* asl_memory_string_cache_search_hash just tells us where to look */
+ 	if (where < s->string_count)
+ 	{
+-		while (s->string_cache[where]->hash == hash)
++		while ((where < s->string_count) && (s->string_cache[where]->hash == hash))
+ 		{
+ 			if (!strcmp(str, s->string_cache[where]->str))
+ 			{
+@@ -378,6 +396,7 @@ asl_memory_string_release(asl_memory_t *
+ 	if (m->refcount > 0) return ASL_STATUS_OK;
+ 
+ 	where = asl_memory_string_cache_search_hash(s, m->hash);
++	if (where >= s->string_count) return ASL_STATUS_OK;
+ 	if (s->string_cache[where]->hash != m->hash) return ASL_STATUS_OK;
+ 
+ 	while (s->string_cache[where] != m)
+--- a/syslogd.tproj/daemon.c
++++ b/syslogd.tproj/daemon.c
+@@ -20,6 +20,7 @@
+  * 
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-11-17: Use the user facility for unknown facility numbers and keep no freed facility value (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-10: Remove process-lifetime transactions (APSL 2.0 section 2.2(b)). */
+ /*
+  * This file contains Original Code and/or Modifications of Original Code
+@@ -573,12 +574,17 @@ aslmsg_verify(asl_msg_t *msg, uint32_t s
+ 		}
+ 
+ 		fac = asl_syslog_faciliy_num_to_name(fnum);
++		if (fac == NULL) fac = FACILITY_USER;
+ 		asl_msg_set_key_val(msg, ASL_KEY_FACILITY, fac);
+ 	}
+ 	else if (!strncmp(fac, SYSTEM_RESERVED, SYSTEM_RESERVED_LEN))
+ 	{
+ 		/* only UID 0 may use "com.apple.system" */
+-		if (uid != 0) asl_msg_set_key_val(msg, ASL_KEY_FACILITY, FACILITY_USER);
++		if (uid != 0)
++		{
++			fac = FACILITY_USER;
++			asl_msg_set_key_val(msg, ASL_KEY_FACILITY, fac);
++		}
+ 	}
+ 
+ 	/*
+--- a/syslogd.tproj/dbserver.c
++++ b/syslogd.tproj/dbserver.c
+@@ -20,6 +20,24 @@
+  * 
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-25: Accept only log messages from senders, skip Mach messages and replies that fail, and free refused requests (APSL 2.0 section 2.2(b)). */
++/*
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ */
+ 
+ #include <TargetConditionals.h>
+ 
+@@ -1020,6 +1038,52 @@ syslogd_state_query(asl_msg_t *q, asl_ms
+ }
+ 
+ static void
++_destroy_request(mach_msg_header_t *msg)
++{
++	mach_msg_base_t *base;
++	mach_msg_descriptor_t *d;
++	mach_msg_size_t i;
++
++	if (msg->msgh_bits & MACH_MSGH_BITS_COMPLEX)
++	{
++		base = (mach_msg_base_t *)msg;
++		d = (mach_msg_descriptor_t *)(base + 1);
++
++		for (i = 0; (d != NULL) && (i < base->body.msgh_descriptor_count); i++)
++		{
++			switch (d->type.type)
++			{
++				case MACH_MSG_PORT_DESCRIPTOR:
++					d = (mach_msg_descriptor_t *)(&(d->port) + 1);
++					break;
++				case MACH_MSG_GUARDED_PORT_DESCRIPTOR:
++					d = (mach_msg_descriptor_t *)(&(d->guarded_port) + 1);
++					break;
++				case MACH_MSG_OOL_DESCRIPTOR:
++				case MACH_MSG_OOL_VOLATILE_DESCRIPTOR:
++					if ((d->out_of_line.address != NULL) && (d->out_of_line.size != 0))
++					{
++						d->out_of_line.type = MACH_MSG_OOL_DESCRIPTOR;
++						d->out_of_line.deallocate = TRUE;
++					}
++					d = (mach_msg_descriptor_t *)(&(d->out_of_line) + 1);
++					break;
++				case MACH_MSG_OOL_PORTS_DESCRIPTOR:
++					if (d->ool_ports.address == NULL) d->ool_ports.count = 0;
++					else d->ool_ports.deallocate = TRUE;
++					d = (mach_msg_descriptor_t *)(&(d->ool_ports) + 1);
++					break;
++				default:
++					d = NULL;
++					break;
++			}
++		}
++	}
++
++	mach_msg_destroy(msg);
++}
++
++static void
+ _server_message_processing(asl_request_msg *request)
+ {
+ 	const uint32_t sbits = MACH_SEND_MSG | MACH_SEND_TIMEOUT;;
+@@ -1041,7 +1105,7 @@ _server_message_processing(asl_request_m
+ 		{
+ 			/* destroy the request - but not the reply port */
+ 			request->head.msgh_remote_port = MACH_PORT_NULL;
+-			mach_msg_destroy(&(request->head));
++			_destroy_request(&(request->head));
+ 		}
+ 	}
+ 	
+@@ -1078,16 +1142,10 @@ _server_message_processing(asl_request_m
+ 		}
+ 		else if (ks != KERN_SUCCESS)
+ 		{
+-			/*
+-			 * Failed to send a reply message.  This should never happen,
+-			 * but the best action is to crash.
+-			 */
+ 			char str[256];
+-			asldebug("FATAL ERROR: mach_msg() send failed with status 0x%08x\n", ks);
+-			snprintf(str, sizeof(str), "[Sender syslogd] [Level 1] [PID %u] [Facility syslog] [Message FATAL ERROR: mach_msg() send failed with status 0x%08x]", global.pid, ks);
++			asldebug("ERROR: mach_msg() send failed with status 0x%08x\n", ks);
++			snprintf(str, sizeof(str), "[Sender syslogd] [Level 3] [PID %u] [Facility syslog] [Message mach_msg() send failed with status 0x%08x]", global.pid, ks);
+ 			internal_log_message(str);
+-			sleep(1);
+-			abort();
+ 		}
+ 	}
+ 	else if (reply->head.msgh_bits & MACH_MSGH_BITS_COMPLEX)
+@@ -1164,6 +1222,14 @@ database_server()
+ 		request->head.msgh_size = rqs;
+ 
+ 		ks = mach_msg(&(request->head), rbits, 0, rqs, global.listen_set, 0, MACH_PORT_NULL);
++		if (((ks & ~MACH_MSG_MASK) == MACH_RCV_TOO_LARGE) || ((ks & ~MACH_MSG_MASK) == MACH_RCV_HEADER_ERROR) || ((ks & ~MACH_MSG_MASK) == MACH_RCV_BODY_ERROR))
++		{
++			asldebug("mach_msg() receive dropped a message with status 0x%08x\n", ks);
++			if ((ks & ~MACH_MSG_MASK) == MACH_RCV_BODY_ERROR) _destroy_request(&(request->head));
++			free(request);
++			continue;
++		}
++
+ 		if (ks != KERN_SUCCESS)
+ 		{
+ 			/*
+@@ -1414,6 +1480,12 @@ _asl_message_processing(char *mbuf, uint
+ 
+ 	if (msg == NULL) return;
+ 
++	if (msg->asl_type != ASL_TYPE_MSG)
++	{
++		asl_msg_release(msg);
++		return;
++	}
++
+ 	client = MACH_PORT_NULL;
+ 	kstatus = task_name_for_pid(mach_task_self(), pid, &client);
+ 	if (kstatus == KERN_SUCCESS) register_session(client, pid);
+@@ -1545,6 +1617,13 @@ __asl_server_create_aux_link
+ 
+ 	if (msg == NULL) return KERN_SUCCESS;
+ 
++	if (msg->asl_type != ASL_TYPE_MSG)
++	{
++		asl_msg_release(msg);
++		*status = ASL_STATUS_INVALID_ARG;
++		return KERN_SUCCESS;
++	}
++
+ 	uid = (uid_t)-1;
+ 	gid = (gid_t)-1;
+ 	pid = (pid_t)-1;

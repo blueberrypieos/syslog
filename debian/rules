@@ -30,6 +30,8 @@ aslmanager_DIR := usr/sbin
 
 include $(PIETOOLCHAIN)/tools.mk
 
+TOOLS_ENTITLED := $(strip $(TOOLS_ENTITLED))
+
 $(MIGDIR)/.generated: $(SRCROOT)/aslcommon/asl_ipc.defs
 	mkdir -p $(MIGDIR)
 	cd $(MIGDIR) && set -o pipefail && $(CC) $(BASE_CFLAGS) -E -x c $(SRCROOT)/aslcommon/asl_ipc.defs | \

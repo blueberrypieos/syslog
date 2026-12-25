@@ -83,7 +83,13 @@ Copyright: 2004-2013 Apple Inc.
 License: APSL-2.0
 
 Files: debian/patches/0004-retention-command.patch
+ debian/patches/0006-aslmanager-retention-checks.patch
 Copyright: 2007-2015 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: APSL-2.0
+
+Files: debian/patches/0005-syslogd-sender-checks.patch
+Copyright: 2004-2015 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: APSL-2.0
 

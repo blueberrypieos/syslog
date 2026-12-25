@@ -2,3 +2,5 @@
 0002-no-transactions.patch
 0003-no-profiles.patch
 0004-retention-command.patch
+0005-syslogd-sender-checks.patch
+0006-aslmanager-retention-checks.patch

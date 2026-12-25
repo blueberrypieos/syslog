@@ -1,0 +1,226 @@
+Description: Keep logs when aslmanager fails and unlink only its own files
+ aslmanager unlinked the path of any message's auxiliary file URL that
+ began with /var/log/asl/, so a URL with .. in it let any local user make
+ root unlink any file. It now unlinks an auxiliary file URL only when it
+ names a file in the store's auxiliary directories.
+ A failed read or gzip write still deleted the log being compressed. The
+ log now stays until its compressed copy is complete. A failed per-level
+ filter also deleted the store file it was filtering. The file now stays
+ when the filter reports a failure.
+ When more than one checkpoint waited, the oldest got sequence 0, so the
+ size limit deleted the newest logs first.
+ The built-in 7 day and 150 MB limits replaced the ttl and all_max set
+ in asl.conf. Only the -ttl and -size options override asl.conf now.
+ With the defaults gone, a store ttl of 0 would delete the store's files.
+ It now means no time limit, as aslmanager(8) says. An ASL directory with
+ ttl 0 is still checked against its size limit, as rotated files are.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-11-17
+
+--- a/aslmanager.tproj/aslmanager.c
++++ b/aslmanager.tproj/aslmanager.c
+@@ -20,6 +20,7 @@
+  *
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-11-17: Let the configured limits apply when no command-line limit is given (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-10: Run retention as a command (APSL 2.0 section 2.2(b)). */
+ /*
+  * This file contains Original Code and/or Modifications of Original Code
+@@ -170,8 +171,6 @@
+ 	store.all_max = DEFAULT_MAX_SIZE;
+ 
+ 	memset(&opts, 0, sizeof(opts));
+-	opts.ttl[LEVEL_ALL] = DEFAULT_TTL;
+-	opts.all_max = DEFAULT_MAX_SIZE;
+ 
+ 	for (i = 1; i < argc; i++)
+ 	{
+--- a/aslmanager.tproj/daemon.c
++++ b/aslmanager.tproj/daemon.c
+@@ -20,6 +20,24 @@
+  *
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-11-17: Keep logs that fail to compress or filter, number checkpoints newest first, keep ASL directories with ttl 0 but still check their size, and unlink an auxiliary file URL only when it names a file in the store's auxiliary directories (APSL 2.0 section 2.2(b)). */
++/*
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ */
+ 
+ #include <string.h>
+ #include <stdio.h>
+@@ -220,8 +238,8 @@
+ int
+ copy_compress_file(asl_out_dst_data_t *asldst, const char *src, const char *dst)
+ {
+-	int in, out;
+-	size_t n;
++	int in, out, status, err;
++	ssize_t n;
+ 	gzFile gz;
+ 	char buf[IOBUFSIZE];
+ 
+@@ -229,7 +247,17 @@
+ 	if (in < 0) return -1;
+ 
+ 	out = open(dst, O_WRONLY | O_CREAT, asldst->mode & 0666);
+-	if (out >= 0) out = asl_out_dst_set_access(out, asldst);
++	if (out >= 0)
++	{
++		out = asl_out_dst_set_access(out, asldst);
++		if (out < 0)
++		{
++			err = errno;
++			unlink(dst);
++			errno = err;
++		}
++	}
++
+ 	if (out < 0)
+ 	{
+ 		close(in);
+@@ -241,19 +269,40 @@
+ 	{
+ 		close(in);
+ 		close(out);
++		unlink(dst);
+ 		return -1;
+ 	}
+ 
+-	do {
++	status = 0;
++	for (;;)
++	{
+ 		n = read(in, buf, sizeof(buf));
+-		if (n > 0) gzwrite(gz, buf, n);
+-	} while (n == IOBUFSIZE);
++		if (n == 0) break;
++		if (n < 0)
++		{
++			if (errno == EINTR) continue;
++			status = -1;
++			break;
++		}
++
++		if (gzwrite(gz, buf, (unsigned)n) != n)
++		{
++			status = -1;
++			break;
++		}
++	}
+ 
+-	gzclose(gz);
++	if (gzclose(gz) != Z_OK) status = -1;
+ 	close(in);
+-	close(out);
+ 
+-	return 0;
++	if (status != 0)
++	{
++		err = errno;
++		unlink(dst);
++		errno = err;
++	}
++
++	return status;
+ }
+ 
+ void
+@@ -684,8 +733,20 @@
+ static void
+ aux_url_callback(const char *url)
+ {
++	const char *dir, *name;
++
+ 	if (url == NULL) return;
+-	if (!strncmp(url, AUX_URL_MINE, AUX_URL_MINE_LEN)) filesystem_unlink(url + AUX_URL_PATH_OFFSET);
++	if (strncmp(url, AUX_URL_MINE, AUX_URL_MINE_LEN)) return;
++
++	dir = url + AUX_URL_MINE_LEN;
++	if (strncmp(dir, "AUX.", 4) && strncmp(dir, "BB.AUX.", 7)) return;
++
++	name = strchr(dir, '/');
++	if (name == NULL) return;
++	name++;
++	if ((name[0] == '\0') || (name[0] == '.') || (strchr(name, '/') != NULL)) return;
++
++	filesystem_unlink(url + AUX_URL_PATH_OFFSET);
+ }
+ 
+ uint32_t
+@@ -716,9 +777,21 @@
+ 		asl_file_close(f);
+ 	}
+ 
+-	filesystem_unlink(src);
+-	if ((status != ASL_STATUS_OK) || (dstcount == 0)) filesystem_unlink(dst);
+-	else filesystem_rename(dst, src);
++	if (status != ASL_STATUS_OK)
++	{
++		filesystem_unlink(dst);
++		return status;
++	}
++
++	if (dstcount == 0)
++	{
++		filesystem_unlink(src);
++		filesystem_unlink(dst);
++	}
++	else
++	{
++		filesystem_rename(dst, src);
++	}
+ 
+ 	return status;
+ }
+@@ -903,7 +976,7 @@
+ 		gid_t ymd_gid = -1;
+ 		uint32_t age = ymd_file_age(e->name, now, &ymd_uid, &ymd_gid);
+ 
+-		if (age > ttl)
++		if ((ttl > 0) && (age > ttl))
+ 		{
+ 			/* file has expired, archive it if required, then unlink it */
+ 			if (dst->rotate_dir != NULL)
+@@ -978,7 +1051,7 @@
+ 	{
+ 		uint32_t age = ymd_file_age(e->name + 4, now, NULL, NULL);
+ 
+-		if (age > ttl)
++		if ((ttl > 0) && (age > ttl))
+ 		{
+ 			if (dst->rotate_dir != NULL)
+ 			{
+@@ -1241,7 +1314,7 @@
+ 			filesystem_rename(fpathsrc, fpathdst);
+ 		}
+ 
+-		for (f = src_list, x = 0; f != NULL; f = f->next, x++)
++		for (f = src_list, x = src_count - 1; f != NULL; f = f->next, x--)
+ 		{
+ 			snprintf(fpathsrc, sizeof(fpathsrc), "%s/%s", dst->dir, f->name);
+ 
+@@ -1477,7 +1550,7 @@
+ 			module_check_size(dst, opts, false, NULL);
+ 		}
+ 	}
+-	else if ((dst->flags & MODULE_FLAG_TYPE_ASL_DIR) && (ttl > 0))
++	else if (dst->flags & MODULE_FLAG_TYPE_ASL_DIR)
+ 	{
+ 		process_asl_data_store(dst, opts);
+ 	}

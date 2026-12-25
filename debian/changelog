@@ -1,3 +1,22 @@
+syslog (406+ds1-4) blueberry-pie-os; urgency=medium
+
+  * syslogd drops query objects sent as log messages. A local user could
+    forge UID 0 with one and use the controls only root may use.
+  * syslogd no longer stops on an unknown facility number, a long reserved
+    facility, a Mach message it cannot receive or a reply it cannot send.
+  * syslogd frees the memory of a request it refuses. A local user could
+    fill syslogd's memory with such requests.
+  * syslogd no longer reads past the end of the memory store's string cache.
+  * aslmanager unlinks an auxiliary file URL only when it names a file in
+    the store's auxiliary directories.
+  * aslmanager keeps a log when compressing or filtering it fails.
+  * aslmanager numbers new checkpoints newest first, so the size limit
+    deletes the oldest logs first.
+  * aslmanager keeps the ttl and all_max set in asl.conf. A store ttl of 0
+    means no time limit.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 25 Dec 2026 01:19:09 +0000
+
 syslog (406+ds1-3) blueberry-pie-os; urgency=medium
 
   * Build-Depend on pietoolchain-host and pietoolchain-sdk.
