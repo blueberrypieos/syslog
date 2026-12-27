@@ -1,0 +1,455 @@
+Description: Limit what local senders use in syslogd
+ The sender statistics hold up to 1024 names of up to 255 bytes. The
+ messages of all other senders are counted under the name (others).
+ A log message or an auxiliary file request holds up to 1 MB of text and
+ 1024 keys. The size and the keys of a query, each multiplied by its
+ number of messages, stay within 1 MB and 16384.
+ Requests that wait for the server queue share a memory limit of
+ memory_max, and one request uses up to 2 MB. Each counts with one page
+ and the pages of its out-of-line memory.
+ syslogd refuses what is over a limit and frees it. At most every 10
+ seconds it logs how many it refused, and the sender of the last one.
+ The kernel's message quota counts messages from the kernel.
+ The data store is replaced, used for auxiliary files and read for
+ statistics under its lock.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-27
+
+--- a/syslogd.tproj/daemon.c
++++ b/syslogd.tproj/daemon.c
+@@ -20,6 +20,7 @@
+  * 
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: Limit the sender statistics and apply the kernel message quota only to kernel messages (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-17: Use the user facility for unknown facility numbers and keep no freed facility value (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-10: Remove process-lifetime transactions (APSL 2.0 section 2.2(b)). */
+ /*
+@@ -66,6 +67,9 @@
+ 
+ #define LIST_SIZE_DELTA 256
+ #define STATS_TABLE_SIZE 256
++#define STATS_SENDER_MAX 1024
++#define STATS_SENDER_LEN_MAX 255
++#define STATS_SENDER_OTHERS "(others)"
+ 
+ #define forever for(;;)
+ 
+@@ -146,6 +150,7 @@
+ 
+ 	t->mcount = 0;
+ 	t->shim_count = 0;
++	t->sender_count = 0;
+ 
+ 	return t;
+ }
+@@ -208,6 +213,7 @@
+ 
+ 	if (t == NULL) return;
+ 	if (sender == NULL) return;
++	if (strlen(sender) > STATS_SENDER_LEN_MAX) sender = STATS_SENDER_OTHERS;
+ 
+ 	/* hash */
+ 	i = 0;
+@@ -224,7 +230,15 @@
+ 		}
+ 	}
+ 
++	if ((t->sender_count >= STATS_SENDER_MAX) && strcmp(sender, STATS_SENDER_OTHERS))
++	{
++		stats_table_update(t, STATS_SENDER_OTHERS, msg_size);
++		return;
++	}
++
+ 	s = (sender_stats_t *)malloc(sizeof(sender_stats_t));
++	if (s == NULL) return;
++
+ 	s->sender = strdup(sender);
+ 	if (s->sender == NULL)
+ 	{
+@@ -236,6 +250,7 @@
+ 	s->size = msg_size;
+ 	s->next = t->bucket[i];
+ 	t->bucket[i] = s;
++	t->sender_count++;
+ }
+ 
+ static uint32_t
+@@ -423,7 +438,7 @@
+ 
+ 
+ 	/* check kernel quota if enabled and no processes are watching */
+-	if ((pid == 0) && (global.mps_limit > 0) && (global.watchers_active == 0))
++	if ((source == SOURCE_KERN) && (pid == 0) && (global.mps_limit > 0) && (global.watchers_active == 0))
+ 	{
+ 		status = kern_quota_check(now, msg, level);
+ 		if (status != VERIFY_STATUS_OK) return status;
+--- a/syslogd.tproj/daemon.h
++++ b/syslogd.tproj/daemon.h
+@@ -20,6 +20,24 @@
+  * 
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: Count the senders in the statistics table (APSL 2.0 section 2.2(b)). */
++/*
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ */
+ 
+ #ifndef __DAEMON_H__
+ #define __DAEMON_H__
+@@ -101,6 +119,7 @@
+ {
+ 	uint32_t mcount;
+ 	uint32_t shim_count;
++	uint32_t sender_count;
+ 	uint32_t bucket_count;
+ 	sender_stats_t **bucket;
+ } stats_table_t;
+--- a/syslogd.tproj/dbserver.c
++++ b/syslogd.tproj/dbserver.c
+@@ -20,6 +20,7 @@
+  * 
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: Limit the size and the keys of messages and requests, limit the memory of queued requests, and use the data store under its lock (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-25: Accept only log messages from senders, skip Mach messages and replies that fail, and free refused requests (APSL 2.0 section 2.2(b)). */
+ /*
+  * This file contains Original Code and/or Modifications of Original Code
+@@ -92,12 +93,22 @@
+ #define ASL_ENTITLEMENT_UID_KEY "com.apple.asl.access_as_uid"
+ #define ASL_ENTITLEMENT_GID_KEY "com.apple.asl.access_as_gid"
+ 
++#define MESSAGE_SIZE_MAX 1048576
++#define MESSAGE_KEYS_MAX 1024
++#define REQUEST_KEYS_MAX 16384
++#define REQUEST_MEMORY_MAX 2097152
++#define REFUSED_LOG_SEC 10
++
+ #define PAGE_ROUND_UP(x) ((((x)+PAGE_SIZE-1)/PAGE_SIZE)*PAGE_SIZE)
+ 
+ static dispatch_queue_t asl_server_queue;
+ static dispatch_queue_t watch_queue;
++static __attribute__((aligned(8))) int64_t request_memory_size;
+ static dispatch_once_t watch_init_once;
+ 
++static int32_t refused_count = 0;
++static long refused_time = 0;
++
+ extern boolean_t asl_ipc_server(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP);
+ 
+ static task_name_t *client_tasks = NULL;
+@@ -511,6 +522,8 @@
+ 	if (asl_check_option(msg, ASL_OPT_DB_FILE))   dbtype |= DB_TYPE_FILE;
+ 	if (asl_check_option(msg, ASL_OPT_DB_MEMORY)) dbtype |= DB_TYPE_MEMORY;
+ 
++	pthread_mutex_lock(global.db_lock);
++
+ 	db_asl_open(dbtype);
+ 
+ 	if (dbtype & DB_TYPE_FILE)
+@@ -568,6 +581,8 @@
+ 		}
+ 	}
+ 
++	pthread_mutex_unlock(global.db_lock);
++
+ 	if (armed == 0)
+ 	{
+ 		armed = 1;
+@@ -1084,6 +1099,113 @@
+ }
+ 
+ static void
++_refused(uint32_t value, const char *unit, audit_token_t token)
++{
++	char str[256];
++	long now, last;
++	int32_t count;
++	uid_t uid = (uid_t)-1;
++	pid_t pid = (pid_t)-1;
++
++	OSAtomicIncrement32Barrier(&refused_count);
++
++	now = time(NULL);
++	last = refused_time;
++	if ((now >= last) && ((now - last) < REFUSED_LOG_SEC)) return;
++	if (!OSAtomicCompareAndSwapLongBarrier(last, now, &refused_time)) return;
++
++	count = refused_count;
++	OSAtomicAdd32Barrier(-count, &refused_count);
++
++	audit_token_to_au32(token, NULL, &uid, NULL, NULL, NULL, &pid, NULL, NULL);
++	snprintf(str, sizeof(str), "[Sender syslogd] [Level 4] [PID %u] [Facility syslog] [Message Refused %d messages or requests, the last with %u %s from PID %d UID %d]", global.pid, count, value, unit, pid, uid);
++	internal_log_message(str);
++}
++
++static uint32_t
++_key_count(const char *str)
++{
++	uint32_t i, n, skip;
++
++	n = 0;
++
++	for (; *str != '\0'; str++)
++	{
++		if (*str == ']') n++;
++		if (*str != '\\') continue;
++
++		skip = 1;
++		if (str[1] == '^') skip = 2;
++		else if ((str[1] == 'M') || ((str[1] >= '0') && (str[1] <= '3'))) skip = 3;
++
++		for (i = 0; (i < skip) && (str[1] != '\0'); i++) str++;
++	}
++
++	return n;
++}
++
++static bool
++_text_accepted(const char *str, uint32_t size, uint32_t count, audit_token_t token)
++{
++	uint32_t keys;
++
++	if (((uint64_t)size * count) > MESSAGE_SIZE_MAX)
++	{
++		_refused(size, "bytes", token);
++		return false;
++	}
++
++	keys = _key_count(str);
++	if ((keys > MESSAGE_KEYS_MAX) || (((uint64_t)keys * count) > REQUEST_KEYS_MAX))
++	{
++		_refused(keys, "keys", token);
++		return false;
++	}
++
++	return true;
++}
++
++static int64_t
++_request_memory(mach_msg_header_t *msg)
++{
++	int64_t size = PAGE_SIZE;
++	mach_msg_base_t *base;
++	mach_msg_descriptor_t *d;
++	mach_msg_size_t i;
++
++	if ((msg->msgh_bits & MACH_MSGH_BITS_COMPLEX) == 0) return size;
++
++	base = (mach_msg_base_t *)msg;
++	d = (mach_msg_descriptor_t *)(base + 1);
++
++	for (i = 0; i < base->body.msgh_descriptor_count; i++)
++	{
++		switch (d->type.type)
++		{
++			case MACH_MSG_PORT_DESCRIPTOR:
++				d = (mach_msg_descriptor_t *)(&(d->port) + 1);
++				break;
++			case MACH_MSG_GUARDED_PORT_DESCRIPTOR:
++				d = (mach_msg_descriptor_t *)(&(d->guarded_port) + 1);
++				break;
++			case MACH_MSG_OOL_DESCRIPTOR:
++			case MACH_MSG_OOL_VOLATILE_DESCRIPTOR:
++				size += PAGE_ROUND_UP((int64_t)d->out_of_line.size);
++				d = (mach_msg_descriptor_t *)(&(d->out_of_line) + 1);
++				break;
++			case MACH_MSG_OOL_PORTS_DESCRIPTOR:
++				size += PAGE_ROUND_UP((int64_t)d->ool_ports.count * sizeof(mach_port_t));
++				d = (mach_msg_descriptor_t *)(&(d->ool_ports) + 1);
++				break;
++			default:
++				return size;
++		}
++	}
++
++	return size;
++}
++
++static void
+ _server_message_processing(asl_request_msg *request)
+ {
+ 	const uint32_t sbits = MACH_SEND_MSG | MACH_SEND_TIMEOUT;;
+@@ -1263,7 +1385,25 @@
+ 		}
+ 		else
+ 		{
+-			dispatch_async(asl_server_queue, ^{ _server_message_processing(request); });
++			int64_t rsize = _request_memory(&(request->head));
++
++			if ((rsize > REQUEST_MEMORY_MAX) || ((request_memory_size + rsize) > global.memory_max))
++			{
++				mach_msg_audit_trailer_t *trailer = (mach_msg_audit_trailer_t *)((char *)request + round_msg(request->head.msgh_size));
++
++				_refused((uint32_t)rsize, "bytes in memory", trailer->msgh_audit);
++				asldebug("Server queue dropped request %d.  request size %lld  queue size %lld  max %lld\n", request->head.msgh_id, rsize, request_memory_size, global.memory_max);
++				_destroy_request(&(request->head));
++				free(request);
++				continue;
++			}
++
++			OSAtomicAdd64(rsize, &request_memory_size);
++
++			dispatch_async(asl_server_queue, ^{
++				_server_message_processing(request);
++				OSAtomicAdd64(-1ll * rsize, &request_memory_size);
++			});
+ 		}
+ 	}
+ }
+@@ -1346,6 +1486,13 @@
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	if ((request != NULL) && !_text_accepted(request, requestCnt, (uint32_t)atoi(request), *token))
++	{
++		vm_deallocate(mach_task_self(), (vm_address_t)request, requestCnt);
++		*status = ASL_STATUS_INVALID_ARG;
++		return KERN_SUCCESS;
++	}
++
+ 	query = asl_msg_list_from_string(request);
+ 	if (request != NULL) vm_deallocate(mach_task_self(), (vm_address_t)request, requestCnt);
+ 	res = NULL;
+@@ -1461,21 +1608,25 @@
+  * and register_session() on the database_server() thread.
+  */
+ static void
+-_asl_message_processing(char *mbuf, uint64_t msize, uid_t uid, gid_t gid, pid_t pid)
++_asl_message_processing(char *mbuf, uint32_t msize, audit_token_t token)
+ {
+ 	asl_msg_t *msg;
+ 	char tmp[64];
+ 	kern_return_t kstatus;
+ 	mach_port_name_t client;
++	uid_t uid = (uid_t)-1;
++	gid_t gid = (gid_t)-1;
++	pid_t pid = (pid_t)-1;
+ 	
+-	msg = asl_msg_from_string(mbuf);
++	msg = NULL;
++	if (_text_accepted(mbuf, msize, 1, token)) msg = asl_msg_from_string(mbuf);
+ 	free(mbuf);
+ 
+ 	/*
+ 	 * process_message() will update global.memory_size with the 
+ 	 * size of msg, and it increements the work_queue_count.
+ 	 */
+-	OSAtomicAdd64(-1ll * msize, &global.memory_size);
++	OSAtomicAdd64(-1ll * (int64_t)msize, &global.memory_size);
+ 	OSAtomicDecrement32(&global.work_queue_count);
+ 
+ 	if (msg == NULL) return;
+@@ -1486,6 +1637,8 @@
+ 		return;
+ 	}
+ 
++	audit_token_to_au32(token, NULL, &uid, &gid, NULL, NULL, &pid, NULL, NULL);
++
+ 	client = MACH_PORT_NULL;
+ 	kstatus = task_name_for_pid(mach_task_self(), pid, &client);
+ 	if (kstatus == KERN_SUCCESS) register_session(client, pid);
+@@ -1517,9 +1670,6 @@
+ 	audit_token_t token
+ )
+ {
+-	uid_t uid;
+-	gid_t gid;
+-	pid_t pid;
+ 	char *mbuf;
+ 
+ 	if (message == NULL) return KERN_SUCCESS;
+@@ -1549,15 +1699,10 @@
+ 
+ 	if (mbuf == NULL) return KERN_SUCCESS;
+ 
+-	uid = (uid_t)-1;
+-	gid = (gid_t)-1;
+-	pid = (pid_t)-1;
+-	audit_token_to_au32(token, NULL, &uid, &gid, NULL, NULL, &pid, NULL, NULL);
+-
+ 	OSAtomicIncrement32(&global.work_queue_count);
+ 	OSAtomicAdd64(messageCnt, &(global.memory_size));
+ 
+-	dispatch_async(asl_server_queue, ^{ _asl_message_processing(mbuf, messageCnt, uid, gid, pid); });
++	dispatch_async(asl_server_queue, ^{ _asl_message_processing(mbuf, messageCnt, token); });
+ 
+ 	return KERN_SUCCESS;
+ }
+@@ -1612,6 +1757,13 @@
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	if (!_text_accepted(message, messageCnt, 1, token))
++	{
++		vm_deallocate(mach_task_self(), (vm_address_t)message, messageCnt);
++		*status = ASL_STATUS_INVALID_ARG;
++		return KERN_SUCCESS;
++	}
++
+ 	msg = asl_msg_from_string(message);
+ 	vm_deallocate(mach_task_self(), (vm_address_t)message, messageCnt);
+ 
+@@ -1643,7 +1795,9 @@
+ 	asl_msg_set_key_val(msg, ASL_KEY_PID, tmp);
+ 
+ 	/* create a file for the client */
++	pthread_mutex_lock(global.db_lock);
+ 	*status = asl_store_open_aux(global.file_db, msg, &fd, &url);
++	pthread_mutex_unlock(global.db_lock);
+ 	asl_msg_release(msg);
+ 	if (*status != ASL_STATUS_OK) return KERN_SUCCESS;
+ 	if (url == NULL)
+--- a/syslogd.tproj/remote.c
++++ b/syslogd.tproj/remote.c
+@@ -20,6 +20,24 @@
+  * 
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: Read the statistics of the data stores under their lock (APSL 2.0 section 2.2(b)). */
++/*
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ */
+ 
+ #include <TargetConditionals.h>
+ 
+@@ -116,8 +134,10 @@
+ 	asl_msg_t *m;
+ 	m = NULL;
+ 
++	pthread_mutex_lock(global.db_lock);
+ 	if (sel == DB_TYPE_FILE) asl_store_statistics(global.file_db, &m);
+ 	if (sel == DB_TYPE_MEMORY) asl_memory_statistics(global.memory_db, &m);
++	pthread_mutex_unlock(global.db_lock);
+ 	return m;
+ }
+ 

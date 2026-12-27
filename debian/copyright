@@ -89,7 +89,13 @@ Copyright: 2007-2015 Apple Inc.
 License: APSL-2.0
 
 Files: debian/patches/0005-syslogd-sender-checks.patch
+ debian/patches/0007-syslogd-limits.patch
 Copyright: 2004-2015 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: APSL-2.0
+
+Files: debian/patches/0008-kernel-log-reads.patch
+Copyright: 2004-2011 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: APSL-2.0
 

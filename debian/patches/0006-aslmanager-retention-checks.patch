@@ -1,22 +1,21 @@
-Description: Keep logs when aslmanager fails and unlink only its own files
- aslmanager unlinked the path of any message's auxiliary file URL that
- began with /var/log/asl/, so a URL with .. in it let any local user make
- root unlink any file. It now unlinks an auxiliary file URL only when it
- names a file in the store's auxiliary directories.
- A failed read or gzip write still deleted the log being compressed. The
- log now stays until its compressed copy is complete. A failed per-level
- filter also deleted the store file it was filtering. The file now stays
- when the filter reports a failure.
- When more than one checkpoint waited, the oldest got sequence 0, so the
- size limit deleted the newest logs first.
- The built-in 7 day and 150 MB limits replaced the ttl and all_max set
- in asl.conf. Only the -ttl and -size options override asl.conf now.
- With the defaults gone, a store ttl of 0 would delete the store's files.
- It now means no time limit, as aslmanager(8) says. An ASL directory with
- ttl 0 is still checked against its size limit, as rotated files are.
+Description: Keep logs when aslmanager fails and keep to the set limits
+ aslmanager deletes a log after its compressed copy is complete. An old
+ copy with the same name is emptied first. A failed read, write or
+ change of access removes the copy and keeps the log. A store file stays
+ when its per-level filter reports a failure.
+ Auxiliary files stay until their directory expires, also when the
+ per-level filter drops the message they belong to.
+ New checkpoints are numbered newest first, so the size limit deletes
+ the oldest logs first.
+ The ttl and all_max set in asl.conf apply. The -ttl and -size options
+ override them. The ASL store has a limit of 150 MB when its line in
+ asl.conf has no all_max. all_max=0 means no size limit.
+ A store ttl of 0 means no time limit, as aslmanager(8) says. An ASL
+ directory with ttl 0 is still checked against its size limit, as
+ rotated files are.
 Author: The Blueberry Pie OS Authors
 Forwarded: no
-Last-Update: 2026-11-17
+Last-Update: 2026-12-27
 
 --- a/aslmanager.tproj/aslmanager.c
 +++ b/aslmanager.tproj/aslmanager.c
@@ -24,7 +23,7 @@ Last-Update: 2026-11-17
   *
   * @APPLE_LICENSE_HEADER_END@
   */
-+/* Modified 2026-11-17: Let the configured limits apply when no command-line limit is given (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-27: Let the configured limits apply when no command-line limit is given, and limit a store with no all_max to the default size (APSL 2.0 section 2.2(b)). */
  /* Modified 2026-11-10: Run retention as a command (APSL 2.0 section 2.2(b)). */
  /*
   * This file contains Original Code and/or Modifications of Original Code
@@ -37,13 +36,24 @@ Last-Update: 2026-11-17
  
  	for (i = 1; i < argc; i++)
  	{
+@@ -223,7 +222,10 @@
+ 		for (r = mod->ruleset; (r != NULL) && (asl_store_dst == NULL); r = r->next)
+ 		{
+ 			if ((r->dst != NULL) && (r->action == ACTION_OUT_DEST) && (!strcmp(r->dst->path, PATH_ASL_STORE)))
++			{
+ 				asl_store_dst = r->dst;
++				if ((asl_store_dst->flags & MODULE_FLAG_ALL_MAX) == 0) asl_store_dst->all_max = DEFAULT_MAX_SIZE;
++			}
+ 		}
+ 
+ 		for (r = mod->ruleset; r != NULL; r = r->next)
 --- a/aslmanager.tproj/daemon.c
 +++ b/aslmanager.tproj/daemon.c
 @@ -20,6 +20,24 @@
   *
   * @APPLE_LICENSE_HEADER_END@
   */
-+/* Modified 2026-11-17: Keep logs that fail to compress or filter, number checkpoints newest first, keep ASL directories with ttl 0 but still check their size, and unlink an auxiliary file URL only when it names a file in the store's auxiliary directories (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-27: Keep logs that fail to compress or filter, empty an old compressed copy before writing it, number checkpoints newest first, keep ASL directories with ttl 0 but still check their size, and leave auxiliary files until their directory expires (APSL 2.0 section 2.2(b)). */
 +/*
 + * This file contains Original Code and/or Modifications of Original Code
 + * as defined in and that are subject to the Apple Public Source License
@@ -64,7 +74,7 @@ Last-Update: 2026-11-17
  
  #include <string.h>
  #include <stdio.h>
-@@ -220,8 +238,8 @@
+@@ -220,16 +238,26 @@
  int
  copy_compress_file(asl_out_dst_data_t *asldst, const char *src, const char *dst)
  {
@@ -75,11 +85,12 @@ Last-Update: 2026-11-17
  	gzFile gz;
  	char buf[IOBUFSIZE];
  
-@@ -229,7 +247,17 @@
+ 	in = open(src, O_RDONLY, 0);
  	if (in < 0) return -1;
  
- 	out = open(dst, O_WRONLY | O_CREAT, asldst->mode & 0666);
+-	out = open(dst, O_WRONLY | O_CREAT, asldst->mode & 0666);
 -	if (out >= 0) out = asl_out_dst_set_access(out, asldst);
++	out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, asldst->mode & 0666);
 +	if (out >= 0)
 +	{
 +		out = asl_out_dst_set_access(out, asldst);
@@ -116,15 +127,15 @@ Last-Update: 2026-11-17
 +			status = -1;
 +			break;
 +		}
-+
+ 
+-	gzclose(gz);
 +		if (gzwrite(gz, buf, (unsigned)n) != n)
 +		{
 +			status = -1;
 +			break;
 +		}
 +	}
- 
--	gzclose(gz);
++
 +	if (gzclose(gz) != Z_OK) status = -1;
  	close(in);
 -	close(out);
@@ -141,29 +152,26 @@ Last-Update: 2026-11-17
  }
  
  void
-@@ -684,8 +733,20 @@
- static void
- aux_url_callback(const char *url)
- {
-+	const char *dir, *name;
-+
- 	if (url == NULL) return;
--	if (!strncmp(url, AUX_URL_MINE, AUX_URL_MINE_LEN)) filesystem_unlink(url + AUX_URL_PATH_OFFSET);
-+	if (strncmp(url, AUX_URL_MINE, AUX_URL_MINE_LEN)) return;
-+
-+	dir = url + AUX_URL_MINE_LEN;
-+	if (strncmp(dir, "AUX.", 4) && strncmp(dir, "BB.AUX.", 7)) return;
-+
-+	name = strchr(dir, '/');
-+	if (name == NULL) return;
-+	name++;
-+	if ((name[0] == '\0') || (name[0] == '.') || (strchr(name, '/') != NULL)) return;
-+
-+	filesystem_unlink(url + AUX_URL_PATH_OFFSET);
+@@ -681,13 +730,6 @@
  }
  
+ 
+-static void
+-aux_url_callback(const char *url)
+-{
+-	if (url == NULL) return;
+-	if (!strncmp(url, AUX_URL_MINE, AUX_URL_MINE_LEN)) filesystem_unlink(url + AUX_URL_PATH_OFFSET);
+-}
+-
  uint32_t
-@@ -716,9 +777,21 @@
+ ymd_file_filter(const char *name, const char *path, uint32_t keep_mask, mode_t ymd_mode, uid_t ymd_uid, gid_t ymd_gid)
+ {
+@@ -712,13 +754,25 @@
+ 		status = asl_file_open_read(name, &f);
+ 		if (status != ASL_STATUS_OK) return status;
+ 
+-		status = asl_file_filter_level(f, dst, keep_mask, ymd_mode, ymd_uid, ymd_gid, &dstcount, aux_url_callback);
++		status = asl_file_filter_level(f, dst, keep_mask, ymd_mode, ymd_uid, ymd_gid, &dstcount, NULL);
  		asl_file_close(f);
  	}
  
@@ -188,7 +196,7 @@ Last-Update: 2026-11-17
  
  	return status;
  }
-@@ -903,7 +976,7 @@
+@@ -903,7 +957,7 @@
  		gid_t ymd_gid = -1;
  		uint32_t age = ymd_file_age(e->name, now, &ymd_uid, &ymd_gid);
  
@@ -197,7 +205,7 @@ Last-Update: 2026-11-17
  		{
  			/* file has expired, archive it if required, then unlink it */
  			if (dst->rotate_dir != NULL)
-@@ -978,7 +1051,7 @@
+@@ -978,7 +1032,7 @@
  	{
  		uint32_t age = ymd_file_age(e->name + 4, now, NULL, NULL);
  
@@ -206,7 +214,7 @@ Last-Update: 2026-11-17
  		{
  			if (dst->rotate_dir != NULL)
  			{
-@@ -1241,7 +1314,7 @@
+@@ -1241,7 +1295,7 @@
  			filesystem_rename(fpathsrc, fpathdst);
  		}
  
@@ -215,7 +223,7 @@ Last-Update: 2026-11-17
  		{
  			snprintf(fpathsrc, sizeof(fpathsrc), "%s/%s", dst->dir, f->name);
  
-@@ -1477,7 +1550,7 @@
+@@ -1477,7 +1531,7 @@
  			module_check_size(dst, opts, false, NULL);
  		}
  	}
@@ -224,3 +232,113 @@ Last-Update: 2026-11-17
  	{
  		process_asl_data_store(dst, opts);
  	}
+--- a/aslcommon/asl_common.c
++++ b/aslcommon/asl_common.c
+@@ -20,6 +20,7 @@
+  *
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: Record that all_max is set (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-11: Omit the shared memory object type and configuration profiles (APSL 2.0 section 2.2(b)). */
+ /*
+  * This file contains Original Code and/or Modifications of Original Code
+@@ -1665,7 +1666,11 @@
+ 		else if (KEYMATCH(p, "dir")) dst->flags |= MODULE_FLAG_TYPE_ASL_DIR;
+ 		else if (KEYMATCH(p, "soft")) dst->flags |= MODULE_FLAG_SOFT_WRITE;
+ 		else if (KEYMATCH(p, "file_max=")) dst->file_max = asl_core_str_to_size(p+9);
+-		else if (KEYMATCH(p, "all_max=")) dst->all_max = asl_core_str_to_size(p+8);
++		else if (KEYMATCH(p, "all_max="))
++		{
++			dst->all_max = asl_core_str_to_size(p+8);
++			dst->flags |= MODULE_FLAG_ALL_MAX;
++		}
+ 		else if (KEYMATCH(p, "style=") || KEYMATCH(p, "rotate="))
+ 		{
+ 			const char *x = p + 6;
+@@ -1754,7 +1759,7 @@
+ 	/* check for ASL_PLACE_DATABASE_DEFAULT */
+ 	if (streq(dst->path, ASL_PLACE_DATABASE_DEFAULT))
+ 	{
+-		dst->flags = MODULE_FLAG_TYPE_ASL_DIR;
++		dst->flags = MODULE_FLAG_TYPE_ASL_DIR | (dst->flags & MODULE_FLAG_ALL_MAX);
+ 	}
+ 
+ 	/* set file_max to all_max if it is zero */
+--- a/aslcommon/asl_common.h
++++ b/aslcommon/asl_common.h
+@@ -20,6 +20,24 @@
+  *
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: Add a flag for a configured all_max (APSL 2.0 section 2.2(b)). */
++/*
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ */
+ 
+ #ifndef __ASL_COMMON_H__
+ #define __ASL_COMMON_H__
+@@ -82,6 +100,7 @@
+ #define MODULE_FLAG_TYPE_ASL_DIR 0x00002000 /* asl format directory */
+ #define MODULE_FLAG_STD_BSD_MSG  0x00004000 /* print format is std, bsd, or msg */
+ #define MODULE_FLAG_SIZE_ONLY    0x00008000 /* checkpoint on file size only */
++#define MODULE_FLAG_ALL_MAX      0x00010000 /* all_max is set */
+ 
+ #define MODULE_NAME_STYLE_FORMAT_MASK    0xf0000000
+ #define MODULE_NAME_STYLE_FORMAT_BS      0x10000000 /* base.stamp */
+--- a/aslmanager.tproj/daemon.h
++++ b/aslmanager.tproj/daemon.h
+@@ -20,6 +20,24 @@
+  *
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: Remove the auxiliary file URL definitions (APSL 2.0 section 2.2(b)). */
++/*
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ */
+ 
+ #include <stdlib.h>
+ #include <stdint.h>
+@@ -40,15 +58,9 @@
+ #define DEBUG_STDERR     0x00000020
+ #define DEBUG_ASL        0x00000040
+ 
+-#define AUX_URL_MINE "file:///var/log/asl/"
+-#define AUX_URL_MINE_LEN 20
+-
+ #define SECONDS_PER_HOUR 3600
+ #define SECONDS_PER_MINUTE 60
+ 
+-/* length of "file://" */
+-#define AUX_URL_PATH_OFFSET 7
+-
+ #define NAME_LIST_FLAG_COMPRESSED 0x00000001
+ 
+ #define DAEMON_STATE_IDLE  0x00000000

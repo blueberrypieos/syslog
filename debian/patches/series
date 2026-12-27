@@ -4,3 +4,5 @@
 0004-retention-command.patch
 0005-syslogd-sender-checks.patch
 0006-aslmanager-retention-checks.patch
+0007-syslogd-limits.patch
+0008-kernel-log-reads.patch

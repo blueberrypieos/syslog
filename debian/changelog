@@ -1,3 +1,22 @@
+syslog (406+ds1-5) blueberry-pie-os; urgency=medium
+
+  * syslogd limits the number and the length of the names in its sender
+    statistics, and the memory of the requests that wait for an answer.
+  * syslogd refuses messages with more than 1 MB of text or 1024 keys, and
+    logs how many it refused.
+  * syslogd logs messages from /var/run/syslog with UID and GID -2.
+  * syslogd counts only kernel messages for the kernel's message quota.
+  * syslogd locks its data store when it creates an auxiliary file or reads
+    the store's statistics.
+  * syslogd keeps kernel log lines that arrive in parts.
+  * aslmanager limits the ASL store to 150 MB again when asl.conf sets no
+    all_max. all_max=0 still means no size limit.
+  * aslmanager keeps an auxiliary file until its directory expires, also
+    when a per-level ttl drops the message it belongs to.
+  * aslmanager empties an old compressed copy before writing a new one.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 06:42:23 +0000
+
 syslog (406+ds1-4) blueberry-pie-os; urgency=medium
 
   * syslogd drops query objects sent as log messages. A local user could

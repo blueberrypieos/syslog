@@ -108,6 +108,9 @@ pie_inputs(void)
         for (int n = 0; n < INPUT_BATCH && (length = recv(fd, line, sizeof(line) - 1, 0)) > 0; n++) {
             line[length] = '\0';
             asl_msg_t *message = asl_input_parse(line, (int)length, NULL, SOURCE_UNKNOWN);
+            if (message == NULL) continue;
+            asl_msg_set_key_val(message, ASL_KEY_UID, "-2");
+            asl_msg_set_key_val(message, ASL_KEY_GID, "-2");
             process_message(message, SOURCE_UNKNOWN);
         }
     });
